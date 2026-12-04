@@ -23,7 +23,8 @@ def cliente(tmp_path):
     url = os.environ.get("TEST_DATABASE_URL", "")
     os.environ["DATABASE_URL"] = url or f"sqlite:///{tmp_path / 'prueba.db'}"
     os.environ.update(ESTACION_INGEST_TOKEN=TOKEN, ESTACION_ADMIN_USER="admin", ESTACION_ADMIN_PASS="clave123",
-                      ESTACION_SECRET="x" * 32, ESTACION_INTERVALO_TRABAJO_S="3600")
+                      ESTACION_SECRET="x" * 32, ESTACION_INTERVALO_TRABAJO_S="3600",
+                      ESTACION_RETENCION_DIAS="400")
     from estacion.ajustes import ajustes
     ajustes.recargar()
     from estacion import router as rmod

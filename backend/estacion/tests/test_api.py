@@ -285,7 +285,7 @@ def test_lote_parcialmente_invalido_y_limites(cliente):
     t0 = int(time.time()) - 3600
     regs = [{"csv": csv(1, t0)}, {"csv": "D,2,0,abc"}, {"csv": csv(3, t0 + 240), "rssi": "x"}, "no-objeto",
             {"csv": csv(4, t0 + 360).replace("D,", "Z,", 1)}, {"csv": csv(5, 123)}, {"csv": csv(6, t0 + 720, eA1=300)},
-            {"csv": csv(7, t0 + 840)}, {"csv": csv(8, T0 - 40 * 86400)}]
+            {"csv": csv(7, t0 + 840)}, {"csv": csv(8, int(time.time()) - 500 * 86400)}]
     r = ingesta(cliente, regs)
     assert r.status_code == 200
     j = r.json()

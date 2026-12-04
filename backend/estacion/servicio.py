@@ -7,6 +7,7 @@ import time
 from . import config as cfgmod
 from .ajustes import ajustes
 from .condensacion import condensacion_pct, punto_rocio
+from .humedad_aire import aplicar_canal, promedio_aire
 from .paquete import PaqueteInvalido, decodificar, parsear, texto_error
 
 RE_NODO = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -113,7 +114,7 @@ def evaluar_registro(cx, cfg, nodo, r, ev, t_servidor):
                          f"Muestreo NPK fallido ({r['n_npk']}/6 lecturas válidas)", r["n_npk"], ts)
         else:
             alerta_resolver(cx, nodo, "err:NPK", ts)
-    for var, val in valores_para_rango(r).items():
+    for var, val in valores_para_rango(_con_humedad_sostenida(cx, nodo, r)).items():
         u = cfg["umbrales"].get(var)
         if val is None or not u:
             continue
@@ -746,8 +747,9 @@ def ultimo(cx, nodo, t=None):
     if not r:
         return dict(base, hay_datos=False, en_linea=False)
     sensor = lambda e, **v: {"ok": e == 0, "error": None if e == 0 else texto_error(e), "codigo": e, **v}
-    a1 = sensor(r["e_a1"], t=r["t1"], h=r["h1"])
-    a2 = sensor(r["e_a2"], t=r["t2"], h=r["h2"])
+    h1, h2 = _humedades_mostradas(cx, nodo, r)
+    a1 = sensor(r["e_a1"], t=r["t1"], h=h1)
+    a2 = sensor(r["e_a2"], t=r["t2"], h=h2)
     npk = None
     if r["ts_npk"] is not None:
         npk = {"ec": r["ec"], "ph": r["ph"], "n": r["n"], "p": r["p"], "k": r["k"], "ts": r["ts_npk"],
@@ -760,7 +762,7 @@ def ultimo(cx, nodo, t=None):
     return dict(base, hay_datos=True, en_linea=(t - r["ts"]) <= cfg["offline_min"] * 60,
                 ts=r["ts"], ts_servidor=r["ts_servidor"], sin_hora_emisora=r["ts_emisora"] == 0, seq=r["seq"],
                 tipo=r["tipo"], rssi=r["rssi"], snr=r["snr"],
-                aire={"a1": a1, "a2": a2, "t": _prom(r["t1"], r["t2"]), "h": _prom(r["h1"], r["h2"])},
+                aire={"a1": a1, "a2": a2, "t": _prom(r["t1"], r["t2"]), "h": _prom(h1, h2)},
                 interno=None if r.get("e_int") is None else sensor(r["e_int"], t=r["t_int"], h=r["h_int"]),
                 caja_condensacion_pct=pct,
                 caja_punto_rocio=None if td is None else round(td, 1),
@@ -830,7 +832,88 @@ BANDAS_DIA = {"t_aire": 0.3, "h_aire": 1.0, "pir": 20.0, "t_suelo": 0.3, "h_suel
               "ec": 0.05, "ph": 0.1, "n": 5.0, "p": 5.0, "k": 5.0}
 
 
+_LOOKBACK_ROCIO_S = 20 * 3600
+
+
+def _filas_humedad(cx, nodo, desde, hasta):
+    return cx.todos(
+        "SELECT ts, h1, t1, e_a1, h2, t2, e_a2 FROM estacion_lecturas "
+        "WHERE nodo = ? AND ts >= ? AND ts <= ? ORDER BY ts, id",
+        (nodo, desde, hasta))
+
+
+def _muestras_canal(filas, canal):
+    if canal == "h1":
+        return [(f["ts"], f["h1"], f["t1"], f["e_a1"]) for f in filas]
+    return [(f["ts"], f["h2"], f["t2"], f["e_a2"]) for f in filas]
+
+
+def _serie_humedad(cx, nodo, var, desde, hasta):
+    """Humedad que se muestra: el 0 que sigue a un 100 % se queda en 100. El CSV no se toca."""
+    filas = _filas_humedad(cx, nodo, desde - _LOOKBACK_ROCIO_S, hasta)
+    prev = [f for f in filas if int(f["ts"]) < desde]
+    vent = [f for f in filas if int(f["ts"]) >= desde]
+    if var == "h_aire":
+        a = aplicar_canal(_muestras_canal(prev, "h1"), _muestras_canal(vent, "h1"))
+        b = aplicar_canal(_muestras_canal(prev, "h2"), _muestras_canal(vent, "h2"))
+        return promedio_aire(a, b)
+    return aplicar_canal(_muestras_canal(prev, var), _muestras_canal(vent, var))
+
+
+def _valor_en(serie, ts):
+    for t, v in reversed(serie):
+        if t == int(ts):
+            return v
+    return None
+
+
+def _humedades_mostradas(cx, nodo, r):
+    """Humedad de la fila ya sostenida. Un error de sensor sigue en nulo."""
+    h1 = r["h1"] if r.get("e_a1") != 0 else _valor_en(_serie_humedad(cx, nodo, "h1", r["ts"], r["ts"]), r["ts"])
+    h2 = r["h2"] if r.get("e_a2") != 0 else _valor_en(_serie_humedad(cx, nodo, "h2", r["ts"], r["ts"]), r["ts"])
+    return h1, h2
+
+
+def _con_humedad_sostenida(cx, nodo, r):
+    h1, h2 = _humedades_mostradas(cx, nodo, r)
+    rr = dict(r)
+    rr["h1"], rr["h2"] = h1, h2
+    return rr
+
+
+def _buckets(serie, paso):
+    grupos = {}
+    for ts, v in serie:
+        b = (int(ts) // paso) * paso
+        grupos.setdefault(b, []).append(float(v))
+    pts = []
+    for b in sorted(grupos):
+        vals = grupos[b]
+        pts.append({"t": b, "prom": round(sum(vals) / len(vals), 3), "min": min(vals), "max": max(vals), "n": len(vals)})
+    return pts
+
+
+def _puntos_humedad(cx, nodo, var, desde, hasta, paso, fuente):
+    pts = _buckets(_serie_humedad(cx, nodo, var, desde, hasta), paso)
+    if fuente != "hora":
+        return pts
+    tienen = {p["t"] for p in pts}
+    filas = cx.todos(
+        "SELECT (hora / ?) * ? AS b, SUM(prom * n) / SUM(n) AS prom, MIN(vmin) AS mn, MAX(vmax) AS mx, SUM(n) AS n "
+        "FROM estacion_agregados_hora WHERE nodo = ? AND var = ? AND hora >= ? AND hora <= ? "
+        "GROUP BY b ORDER BY b", (paso, paso, nodo, var, desde - desde % 3600, hasta))
+    for f in filas:
+        b = int(f["b"])
+        if b in tienen or f["prom"] is None:
+            continue
+        pts.append({"t": b, "prom": round(float(f["prom"]), 3), "min": float(f["mn"]), "max": float(f["mx"]), "n": int(f["n"])})
+    pts.sort(key=lambda p: p["t"])
+    return pts
+
+
 def _puntos(cx, nodo, var, desde, hasta, paso, fuente):
+    if var in ("h1", "h2", "h_aire"):
+        return _puntos_humedad(cx, nodo, var, desde, hasta, paso, fuente)
     origen = "pir" if var == "par" else var
     if fuente == "crudo":
         expr, tcol, filtro = VARS_HIST[origen]
@@ -890,6 +973,8 @@ def segundos_en_extremo(puntos, decimales: int, hueco_max_s: int, muestra_s: int
 
 
 def _lecturas_crudas(cx, nodo, var, desde, hasta):
+    if var in ("h1", "h2", "h_aire"):
+        return _serie_humedad(cx, nodo, var, desde, hasta)
     origen = "pir" if var == "par" else var
     expr, tcol, filtro = VARS_HIST[origen]
     filas = cx.todos(
@@ -1026,11 +1111,14 @@ def resumen_dia(cx, nodo, t=None):
     desde = _inicio_dia_hmo(t)
     vars_out = {}
     for var, banda in BANDAS_DIA.items():
-        expr, tcol, filtro = VARS_HIST[var]
-        filas = cx.todos(
-            f"SELECT {tcol} AS t, ({expr}) AS v FROM estacion_lecturas WHERE nodo = ? AND {tcol} >= ? AND {tcol} <= ? "
-            f"AND ({expr}) IS NOT NULL {filtro} ORDER BY {tcol}", (nodo, desde, t))
-        vals = [(int(f["t"]), float(f["v"])) for f in filas if f["t"] is not None and f["v"] is not None]
+        if var == "h_aire":
+            vals = _serie_humedad(cx, nodo, "h_aire", desde, t)
+        else:
+            expr, tcol, filtro = VARS_HIST[var]
+            filas = cx.todos(
+                f"SELECT {tcol} AS t, ({expr}) AS v FROM estacion_lecturas WHERE nodo = ? AND {tcol} >= ? AND {tcol} <= ? "
+                f"AND ({expr}) IS NOT NULL {filtro} ORDER BY {tcol}", (nodo, desde, t))
+            vals = [(int(f["t"]), float(f["v"])) for f in filas if f["t"] is not None and f["v"] is not None]
         if not vals:
             vars_out[var] = None
             continue
